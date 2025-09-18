@@ -5,7 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
-
+#include "spinlock.h"
+#include "proc.h"
 /*
  * the kernel's page table.
  */
@@ -181,9 +182,11 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
     if((pte = walk(pagetable, a, 0)) == 0)
-      panic("uvmunmap: walk");
+       panic("uvmunmap: walk");
+      
     if((*pte & PTE_V) == 0)
       panic("uvmunmap: not mapped");
+       
     if(PTE_FLAGS(*pte) == PTE_V)
       panic("uvmunmap: not a leaf");
     if(do_free){
@@ -311,7 +314,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  // char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
@@ -319,14 +322,27 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
+    
+    // if pte is write ,then set COW
+    if(*pte& PTE_W)
+    {
+      *pte=(*pte&~PTE_W)|PTE_COW;
+
+    }
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+      if(mappages(new, i, PGSIZE, pa, flags) != 0){
+     
       goto err;
     }
+    //ref page +1
+    krefpage((void *)pa);
+    // if((mem = kalloc()) == 0)
+    //   goto err;
+    // memmove(mem, (char*)pa, PGSIZE);
+    // if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+    //   kfree(mem);
+    //   goto err;
+    // }
   }
   return 0;
 
@@ -357,6 +373,10 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
   uint64 n, va0, pa0;
 
   while(len > 0){
+    if(uvmcheckCOW(dstva))
+    {
+      uvmcopyCOW(dstva);
+    }
     va0 = PGROUNDDOWN(dstva);
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
@@ -439,4 +459,39 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   } else {
     return -1;
   }
+}
+
+
+int uvmcheckCOW(uint64 va)
+{
+  pte_t *pte;
+  struct proc* p=myproc();
+  return va<p->sz
+  && ((pte=walk(p->pagetable,va,0))!=0)
+  && (*pte&PTE_V)
+  && (*pte&PTE_COW);
+}
+
+
+int uvmcopyCOW(uint64 va)
+{
+  pte_t *pte;
+  struct proc* p=myproc();
+  if((pte=walk(p->pagetable,va,0))==0)
+  {
+    panic("uvmcopyCOW :walk");
+  }
+  uint64 pa=PTE2PA(*pte);
+  uint64 new=(uint64)kcopy_n_COW((void *)pa);
+  if(new ==0)
+  {
+    return -1;
+  }
+  uint64 flag=(PTE_FLAGS(*pte)|PTE_W)&~PTE_COW;
+  uvmunmap(p->pagetable,PGROUNDDOWN(va),1,0);
+  if(mappages(p->pagetable,va,1,new,flag)==-1)
+  {
+    panic("uvmcopyCOW :mappages");
+  }
+  return 0;
 }

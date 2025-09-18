@@ -14,6 +14,14 @@ void freerange(void *pa_start, void *pa_end);
 extern char end[]; // first address after kernel.
                    // defined by kernel.ld.
 
+#define PA2PGREF_ID(p) (((p)-KERNBASE)/PGSIZE)      // 由物理地址获取物理页id
+#define PGREF_MAX_ENTRIES PA2PGREF_ID(PHYSTOP)      // 物理页数上限
+
+int pageref[PGREF_MAX_ENTRIES];         //每个物理页的引用数 数组（pageref[i]表示第i个物理页的引用数）
+struct spinlock pgreflock;              //用于pageref数组的锁，防止竞态条件引起内存泄漏
+
+#define PA2PGREF(p) pageref[PA2PGREF_ID((uint64)(p))]       //获取地址对应物理页引用数
+
 struct run {
   struct run *next;
 };
@@ -27,6 +35,7 @@ void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&pgreflock,"pageref" );
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -51,15 +60,23 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
-  memset(pa, 1, PGSIZE);
 
-  r = (struct run*)pa;
+  //ref =0 free physical page
+  acquire(&pgreflock);
+  if(--PA2PGREF(pa)<=0)
+  {
+    // Fill with junk to catch dangling refs.
+  memset(pa, 1, PGSIZE);
+    r = (struct run*)pa;
 
   acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
   release(&kmem.lock);
+  }
+  release(&pgreflock);
+
+  
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -77,6 +94,35 @@ kalloc(void)
   release(&kmem.lock);
 
   if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+    {memset((char*)r, 5, PGSIZE); // fill with junk
+      PA2PGREF(r)=1;  
+    }
   return (void*)r;
+}
+
+void krefpage(void * pa)
+{
+  acquire(&pgreflock);
+  PA2PGREF(pa)++;
+  release(&pgreflock);
+}
+
+void *kcopy_n_COW(void *pa)
+{
+  acquire(&pgreflock);
+  if(PA2PGREF(pa)<=1)
+  {
+    release(&pgreflock);
+    return pa;
+  }
+  uint64 new=(uint64)kalloc();
+  if(new==0)
+  {
+    release(&pgreflock);
+    return 0;
+  }
+  memmove((void *)new,(void *)pa,PGSIZE);
+  PA2PGREF(pa)--;
+  release(&pgreflock);
+    return (void *)new;
 }
